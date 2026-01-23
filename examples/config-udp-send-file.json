@@ -1,0 +1,14 @@
+{
+  "udp": {
+    "send": {
+      "mode": "file",
+      "src_ip": "192.168.11.11",
+      "src_port": 65530,
+      "dst_ip": "192.168.11.9",
+      "dst_port": 65520,
+      "payload_file": "/root/workspace/nettools/bin/packet.bin",
+      "count": 10000,
+      "interval_ms": 1000
+    }
+  }
+}

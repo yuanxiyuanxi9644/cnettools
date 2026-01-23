@@ -17,6 +17,8 @@
 
 #define DEFAULT_COUNT 1
 #define DEFAULT_INTERVAL_MS 0
+#define MODE_FILE "file"
+#define MODE_LENGTH "length"
 
 static void print_udp_send_help(void)
 {
@@ -27,11 +29,14 @@ static void print_udp_send_help(void)
     printf("  -p, --src-port <port>  Source port\n");
     printf("  -d, --dst-ip <addr>    Destination IP address (required)\n");
     printf("  -P, --dst-port <port>  Destination port (required)\n");
-    printf("  -f, --file <file>      Payload file (required)\n");
+    printf("  -f, --file <file>      Payload file (for file mode)\n");
     printf("  -n, --count <num>      Number of packets to send (default: 1)\n");
     printf("  -i, --interval <ms>    Interval between packets in ms (default: 0)\n");
     printf("  -h, --help             Show help\n\n");
-    printf("Use '-c <file>' at the command root to specify a config file.\n");
+    printf("Config file options (use '-c <file>' at command root):\n");
+    printf("  mode          \"file\" or \"length\" (default: \"file\")\n");
+    printf("  payload_file  Path to payload file (for file mode)\n");
+    printf("  payload_size  Payload size in bytes (for length mode)\n");
 }
 
 static int parse_port(const char *s)
@@ -76,6 +81,22 @@ static int load_payload(const char *filename, char **out, size_t *out_size)
     return 0;
 }
 
+static int generate_length_payload(size_t size, int packet_num, char **out, size_t *out_size)
+{
+    char *buf = malloc(size);
+    if (!buf) {
+        fprintf(stderr, "Failed to allocate payload of size %zu\n", size);
+        return -1;
+    }
+
+    memset(buf, 0, size);
+    buf[0] = (char)(packet_num & 0xFF);
+
+    *out = buf;
+    *out_size = size;
+    return 0;
+}
+
 static void msleep(int ms)
 {
     struct timespec tv;
@@ -91,6 +112,8 @@ int cmd_udp_send(int argc, char *argv[], json_value_t *config)
     char dst_ip[64] = "";
     int dst_port = 0;
     char payload_file[256] = "";
+    size_t payload_size = 0;
+    const char *mode = MODE_FILE;
     int count = DEFAULT_COUNT;
     int interval_ms = DEFAULT_INTERVAL_MS;
 
@@ -125,11 +148,18 @@ int cmd_udp_send(int argc, char *argv[], json_value_t *config)
                 dst_port = json_get_int(json_get(send, "dst_port"), 0);
                 src_port = json_get_int(json_get(send, "src_port"), 0);
 
+                val = json_get_string(json_get(send, "mode"), NULL);
+                if (val) {
+                    mode = val;
+                }
+
                 val = json_get_string(json_get(send, "payload_file"), NULL);
                 if (val) {
                     strncpy(payload_file, val, sizeof(payload_file) - 1);
                     payload_file[sizeof(payload_file) - 1] = '\0';
                 }
+
+                payload_size = (size_t)json_get_int(json_get(send, "payload_size"), 0);
 
                 count = json_get_int(json_get(send, "count"), DEFAULT_COUNT);
                 interval_ms = json_get_int(json_get(send, "interval_ms"), DEFAULT_INTERVAL_MS);
@@ -176,16 +206,33 @@ int cmd_udp_send(int argc, char *argv[], json_value_t *config)
         fprintf(stderr, "Error: destination port is required (--dst-port or config)\n");
         return 1;
     }
-    if (payload_file[0] == '\0') {
-        fprintf(stderr, "Error: payload file is required (--file or config)\n");
-        return 1;
+
+    /* Validate mode and required fields */
+    if (strcmp(mode, MODE_LENGTH) == 0) {
+        /* Length mode requires payload_size */
+        if (payload_size == 0) {
+            fprintf(stderr, "Error: payload_size is required for length mode\n");
+            return 1;
+        }
+    } else {
+        /* File mode (default) requires payload_file */
+        if (payload_file[0] == '\0') {
+            fprintf(stderr, "Error: payload_file is required for file mode\n");
+            return 1;
+        }
     }
 
-    /* Load payload */
+    /* Load or generate payload */
     char *payload = NULL;
-    size_t payload_size;
-    if (load_payload(payload_file, &payload, &payload_size) != 0) {
-        return 1;
+    size_t current_payload_size;
+    if (strcmp(mode, MODE_LENGTH) == 0) {
+        if (generate_length_payload(payload_size, 0, &payload, &current_payload_size) != 0) {
+            return 1;
+        }
+    } else {
+        if (load_payload(payload_file, &payload, &current_payload_size) != 0) {
+            return 1;
+        }
     }
 
     /* Create socket */
@@ -226,14 +273,22 @@ int cmd_udp_send(int argc, char *argv[], json_value_t *config)
 
     /* Send packets */
     printf("Sending %d UDP packet(s) to %s:%d\n", count, dst_ip, dst_port);
-    printf("Payload size: %zu bytes\n", payload_size);
+    printf("Payload size: %zu bytes\n", current_payload_size);
+    printf("Mode: %s\n", mode);
     if (interval_ms > 0) {
         printf("Interval: %d ms\n", interval_ms);
     }
 
     int sent = 0;
     for (int i = 0; i < count; i++) {
-        ssize_t n = sendto(sock, payload, payload_size, 0,
+        /* Regenerate payload for length mode to update packet number */
+        if (strcmp(mode, MODE_LENGTH) == 0 && i > 0) {
+            free(payload);
+            if (generate_length_payload(payload_size, i, &payload, &current_payload_size) != 0) {
+                break;
+            }
+        }
+        ssize_t n = sendto(sock, payload, current_payload_size, 0,
                            (struct sockaddr *)&dst_addr, sizeof(dst_addr));
         if (n < 0) {
             perror("sendto");
